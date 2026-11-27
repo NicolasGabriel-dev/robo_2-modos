@@ -17,6 +17,8 @@ constexpr uint32_t FAILSAFE_TIMEOUT_MS = 5000;
 constexpr char AP_SSID[] = "Teste-Motores-ESP32";
 constexpr char AP_PASSWORD[] = "12345678";
 
+enum class MotorSide : uint8_t { Left, Right };
+
 struct Motor {
   char id;
   const char *name;
@@ -24,13 +26,15 @@ struct Motor {
   uint8_t in1Pin;
   uint8_t in2Pin;
   uint8_t pwmChannel;
+  bool inverted;
+  MotorSide side;
 };
 
 Motor motors[] = {
-    {'A', "Dianteiro Esquerdo", 25, 26, 27, 0},
-    {'B', "Dianteiro Direito", 33, 32, 13, 1},
-    {'C', "Traseiro Esquerdo", 18, 19, 21, 2},
-    {'D', "Traseiro Direito", 4, 22, 23, 3},
+    {'A', "Traseiro Direito", 25, 26, 27, 0, false, MotorSide::Right},
+    {'B', "Traseiro Esquerdo", 33, 32, 13, 1, false, MotorSide::Left},
+    {'C', "Dianteiro Direito", 18, 19, 21, 2, true, MotorSide::Right},
+    {'D', "Dianteiro Esquerdo", 4, 22, 23, 3, false, MotorSide::Left},
 };
 constexpr size_t MOTOR_COUNT = sizeof(motors) / sizeof(motors[0]);
 
@@ -104,6 +108,70 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     button:disabled { opacity: .55; cursor: wait; }
     .group-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 13px; }
     .group-button { min-height: 48px; }
+    .dpad-wrap {
+      display: flex; flex-direction: column; align-items: center; gap: 12px;
+      margin-top: 14px;
+    }
+    .dpad {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: clamp(8px, 2.5vw, 12px);
+      width: min(100%, 288px);
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .dpad-spacer { pointer-events: none; }
+    .dpad-btn {
+      aspect-ratio: 1;
+      min-height: 64px;
+      display: grid;
+      place-items: center;
+      padding: 0;
+      border: 1px solid #3c4a5e;
+      border-radius: 16px;
+      background: #222b37;
+      color: #eef2f8;
+      cursor: pointer;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      transition: transform .08s ease, background-color .12s ease, border-color .12s ease, box-shadow .12s ease;
+    }
+    .dpad-btn svg { width: clamp(26px, 7vw, 34px); height: clamp(26px, 7vw, 34px); pointer-events: none; }
+    .dpad-btn.is-active, .dpad-btn:active {
+      background: #2b4c78;
+      border-color: #6bb2ff;
+      box-shadow: 0 0 0 2px #5da8ff44;
+      transform: scale(.96);
+    }
+    .dpad-btn.dpad-stop {
+      border-color: #6b2e37;
+      background: #331d24;
+      color: #ffc1c8;
+    }
+    .dpad-btn.dpad-stop.is-active, .dpad-btn.dpad-stop:active {
+      background: #7b2532;
+      border-color: #f05b6b;
+      box-shadow: 0 0 0 2px #f05b6b44;
+    }
+    .kbd-hint {
+      margin: 0;
+      color: #8794a5;
+      font-size: .8rem;
+      text-align: center;
+      line-height: 1.45;
+    }
+    .kbd {
+      display: inline-block;
+      padding: 1px 6px;
+      border: 1px solid #364253;
+      border-radius: 5px;
+      background: #10141b;
+      color: #c7d2e0;
+      font: .75rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
     .status-line { justify-content: flex-start; flex-wrap: wrap; font-size: .85rem; }
     .status-pill { display: inline-flex; align-items: center; gap: 7px; color: #9da9b9; }
     .dot { width: 9px; height: 9px; border-radius: 50%; background: #8993a1; }
@@ -136,9 +204,42 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       <div class="range-labels"><span>0</span><span>255</span></div>
     </section>
 
+    <section class="panel" aria-labelledby="dpad-title">
+      <div class="panel-heading">
+        <h2 id="dpad-title">Controle manual</h2>
+        <span class="motor-name" id="drive-state">Parado</span>
+      </div>
+      <div class="dpad-wrap">
+        <div class="dpad" role="group" aria-label="Setas de direção">
+          <div class="dpad-spacer" aria-hidden="true"></div>
+          <button type="button" class="dpad-btn" data-drive="forward" aria-label="Frente" title="Frente (Seta para cima)">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 4l-7 8h4.5v8h5v-8H19z"/></svg>
+          </button>
+          <div class="dpad-spacer" aria-hidden="true"></div>
+
+          <button type="button" class="dpad-btn" data-drive="left" aria-label="Girar esquerda" title="Esquerda (Seta para esquerda)">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 12l8-7v4.5h8v5h-8V19z"/></svg>
+          </button>
+          <button type="button" class="dpad-btn dpad-stop" id="dpad-stop" aria-label="Parar" title="Parar">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+          </button>
+          <button type="button" class="dpad-btn" data-drive="right" aria-label="Girar direita" title="Direita (Seta para direita)">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M20 12l-8 7v-4.5H4v-5h8V5z"/></svg>
+          </button>
+
+          <div class="dpad-spacer" aria-hidden="true"></div>
+          <button type="button" class="dpad-btn" data-drive="reverse" aria-label="Ré" title="Ré (Seta para baixo)">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 20l7-8h-4.5V4h-5v8H5z"/></svg>
+          </button>
+          <div class="dpad-spacer" aria-hidden="true"></div>
+        </div>
+        <p class="kbd-hint">Segure uma seta na tela ou use <span class="kbd">↑</span> <span class="kbd">↓</span> <span class="kbd">←</span> <span class="kbd">→</span> no teclado; solte para parar.</p>
+      </div>
+    </section>
+
     <section aria-label="Controles individuais" class="motor-grid">
       <article class="motor-card">
-        <div class="motor-heading"><div><h2>Motor A</h2><div class="motor-name">Dianteiro Esquerdo</div></div><div class="pins">PWM 25<br>IN1 26 · IN2 27</div></div>
+        <div class="motor-heading"><div><h2>Motor A</h2><div class="motor-name">Traseiro Direito</div></div><div class="pins">PWM 25<br>IN1 26 · IN2 27</div></div>
         <div class="actions">
           <button class="action forward" data-motor="A" data-dir="1">Frente</button>
           <button class="action stop" data-motor="A" data-dir="0">Parar</button>
@@ -146,7 +247,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         </div>
       </article>
       <article class="motor-card">
-        <div class="motor-heading"><div><h2>Motor B</h2><div class="motor-name">Dianteiro Direito</div></div><div class="pins">PWM 33<br>IN1 32 · IN2 13</div></div>
+        <div class="motor-heading"><div><h2>Motor B</h2><div class="motor-name">Traseiro Esquerdo</div></div><div class="pins">PWM 33<br>IN1 32 · IN2 13</div></div>
         <div class="actions">
           <button class="action forward" data-motor="B" data-dir="1">Frente</button>
           <button class="action stop" data-motor="B" data-dir="0">Parar</button>
@@ -154,7 +255,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         </div>
       </article>
       <article class="motor-card">
-        <div class="motor-heading"><div><h2>Motor C</h2><div class="motor-name">Traseiro Esquerdo</div></div><div class="pins">PWM 18<br>IN1 19 · IN2 21</div></div>
+        <div class="motor-heading"><div><h2>Motor C</h2><div class="motor-name">Dianteiro Direito</div></div><div class="pins">PWM 18<br>IN1 19 · IN2 21</div></div>
         <div class="actions">
           <button class="action forward" data-motor="C" data-dir="1">Frente</button>
           <button class="action stop" data-motor="C" data-dir="0">Parar</button>
@@ -162,7 +263,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         </div>
       </article>
       <article class="motor-card">
-        <div class="motor-heading"><div><h2>Motor D</h2><div class="motor-name">Traseiro Direito</div></div><div class="pins">PWM 4<br>IN1 22 · IN2 23</div></div>
+        <div class="motor-heading"><div><h2>Motor D</h2><div class="motor-name">Dianteiro Esquerdo</div></div><div class="pins">PWM 4<br>IN1 22 · IN2 23</div></div>
         <div class="actions">
           <button class="action forward" data-motor="D" data-dir="1">Frente</button>
           <button class="action stop" data-motor="D" data-dir="0">Parar</button>
@@ -193,14 +294,41 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     const lastRequest = document.getElementById('last-request');
     const connection = document.getElementById('connection');
     const statusDot = document.getElementById('status-dot');
-    let requestPending = false;
+    const driveState = document.getElementById('drive-state');
 
-    speedSlider.addEventListener('input', () => { speedValue.value = speedSlider.value; });
+    let inFlight = false;
+    let queuedCommand = null;
+    let activeDrive = null;
+    let activePointerId = null;
+    let keepAliveTimer = null;
+    const heldKeys = [];
+
+    const DRIVE_LABELS = {
+      forward: 'Frente',
+      reverse: 'Ré',
+      left: 'Esquerda',
+      right: 'Direita'
+    };
+    const KEY_TO_DRIVE = {
+      ArrowUp: 'forward',
+      ArrowDown: 'reverse',
+      ArrowLeft: 'left',
+      ArrowRight: 'right'
+    };
+
+    speedSlider.addEventListener('input', () => {
+      speedValue.value = speedSlider.value;
+    });
+    speedSlider.addEventListener('change', () => {
+      speedSlider.blur();
+    });
 
     async function sendCommand(url, label) {
-      if (requestPending) return;
-      requestPending = true;
-      document.querySelectorAll('button').forEach(button => { button.disabled = true; });
+      if (inFlight) {
+        queuedCommand = { url, label };
+        return;
+      }
+      inFlight = true;
       lastRequest.textContent = 'Enviando: ' + label + '…';
       try {
         const response = await fetch(url, { cache: 'no-store' });
@@ -212,8 +340,12 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         lastRequest.textContent = 'Falha: ' + label + ' (' + error.message + ')';
         setConnection(false);
       } finally {
-        requestPending = false;
-        document.querySelectorAll('button').forEach(button => { button.disabled = false; });
+        inFlight = false;
+        if (queuedCommand) {
+          const next = queuedCommand;
+          queuedCommand = null;
+          sendCommand(next.url, next.label);
+        }
       }
     }
 
@@ -222,8 +354,115 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       statusDot.className = 'dot ' + (online ? 'online' : 'offline');
     }
 
+    function updateDpadHighlight(mode) {
+      document.querySelectorAll('[data-drive]').forEach(btn => {
+        btn.classList.toggle('is-active', btn.dataset.drive === mode);
+      });
+      driveState.textContent = mode ? DRIVE_LABELS[mode] : 'Parado';
+    }
+
+    function startKeepAlive() {
+      stopKeepAlive();
+      keepAliveTimer = setInterval(() => {
+        if (!activeDrive || inFlight || queuedCommand) return;
+        const query = new URLSearchParams({ mode: activeDrive, speed: speedSlider.value });
+        sendCommand('/group?' + query.toString(), 'Manual: ' + DRIVE_LABELS[activeDrive]);
+      }, 2000);
+    }
+
+    function stopKeepAlive() {
+      if (keepAliveTimer !== null) {
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = null;
+      }
+    }
+
+    function setManualDrive(mode) {
+      if (mode === activeDrive) return;
+      activeDrive = mode;
+      updateDpadHighlight(mode);
+      if (mode) {
+        const query = new URLSearchParams({ mode, speed: speedSlider.value });
+        sendCommand('/group?' + query.toString(), 'Manual: ' + DRIVE_LABELS[mode]);
+        startKeepAlive();
+      } else {
+        stopKeepAlive();
+        sendCommand('/stop-all', 'Parar');
+      }
+    }
+
+    function clearManualState() {
+      stopKeepAlive();
+      activeDrive = null;
+      activePointerId = null;
+      heldKeys.length = 0;
+      updateDpadHighlight(null);
+    }
+
+    function releaseManualAll() {
+      heldKeys.length = 0;
+      activePointerId = null;
+      setManualDrive(null);
+    }
+
+    function forceStopAll() {
+      clearManualState();
+      sendCommand('/stop-all', 'Parar todos os motores');
+    }
+
+    document.querySelectorAll('[data-drive]').forEach(button => {
+      button.addEventListener('contextmenu', e => e.preventDefault());
+      button.addEventListener('pointerdown', e => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        e.preventDefault();
+        activePointerId = e.pointerId;
+        if (button.setPointerCapture) {
+          try { button.setPointerCapture(e.pointerId); } catch (_) {}
+        }
+        setManualDrive(button.dataset.drive);
+      });
+      const endPointer = e => {
+        if (activePointerId !== e.pointerId) return;
+        activePointerId = null;
+        const fallbackKey = heldKeys.length ? KEY_TO_DRIVE[heldKeys[heldKeys.length - 1]] : null;
+        setManualDrive(fallbackKey);
+      };
+      button.addEventListener('pointerup', endPointer);
+      button.addEventListener('pointercancel', endPointer);
+      button.addEventListener('lostpointercapture', endPointer);
+    });
+
+    document.getElementById('dpad-stop').addEventListener('click', forceStopAll);
+
+    window.addEventListener('keydown', e => {
+      const mode = KEY_TO_DRIVE[e.key];
+      if (!mode) return;
+      e.preventDefault();
+      if (e.repeat) return;
+      if (!heldKeys.includes(e.key)) heldKeys.push(e.key);
+      if (activePointerId === null) setManualDrive(mode);
+    });
+
+    window.addEventListener('keyup', e => {
+      const mode = KEY_TO_DRIVE[e.key];
+      if (!mode) return;
+      e.preventDefault();
+      const idx = heldKeys.indexOf(e.key);
+      if (idx !== -1) heldKeys.splice(idx, 1);
+      if (activePointerId === null) {
+        const nextMode = heldKeys.length ? KEY_TO_DRIVE[heldKeys[heldKeys.length - 1]] : null;
+        setManualDrive(nextMode);
+      }
+    });
+
+    window.addEventListener('blur', releaseManualAll);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) releaseManualAll();
+    });
+
     document.querySelectorAll('[data-motor]').forEach(button => {
       button.addEventListener('click', () => {
+        clearManualState();
         const query = new URLSearchParams({
           id: button.dataset.motor,
           dir: button.dataset.dir,
@@ -235,17 +474,16 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
     document.querySelectorAll('[data-mode]').forEach(button => {
       button.addEventListener('click', () => {
+        clearManualState();
         const query = new URLSearchParams({ mode: button.dataset.mode, speed: speedSlider.value });
         sendCommand('/group?' + query.toString(), button.textContent);
       });
     });
 
-    document.getElementById('stop-all').addEventListener('click', () => {
-      sendCommand('/stop-all', 'Parar todos os motores');
-    });
+    document.getElementById('stop-all').addEventListener('click', forceStopAll);
 
     async function checkStatus() {
-      if (requestPending) return;
+      if (inFlight || activeDrive !== null) return;
       try {
         const response = await fetch('/status', { cache: 'no-store' });
         if (!response.ok) throw new Error('HTTP ' + response.status);
@@ -302,8 +540,9 @@ void setMotorLocked(size_t index, int direction, uint8_t speed) {
   }
 
   writePwm(motor, 0);
-  digitalWrite(motor.in1Pin, direction > 0 ? HIGH : LOW);
-  digitalWrite(motor.in2Pin, direction > 0 ? LOW : HIGH);
+  const bool forward = motor.inverted ? (direction < 0) : (direction > 0);
+  digitalWrite(motor.in1Pin, forward ? HIGH : LOW);
+  digitalWrite(motor.in2Pin, forward ? LOW : HIGH);
   writePwm(motor, speed);
   motorActive[index] = true;
 }
@@ -417,15 +656,13 @@ void setupRoutes() {
     } else if (mode == "reverse") {
       for (int &direction : directions) direction = -1;
     } else if (mode == "left") {
-      directions[0] = -1;
-      directions[1] = 1;
-      directions[2] = -1;
-      directions[3] = 1;
+      for (size_t i = 0; i < MOTOR_COUNT; ++i) {
+        directions[i] = motors[i].side == MotorSide::Left ? -1 : 1;
+      }
     } else if (mode == "right") {
-      directions[0] = 1;
-      directions[1] = -1;
-      directions[2] = 1;
-      directions[3] = -1;
+      for (size_t i = 0; i < MOTOR_COUNT; ++i) {
+        directions[i] = motors[i].side == MotorSide::Left ? 1 : -1;
+      }
     } else {
       sendJsonError(request, 400, "Modo invalido");
       return;
