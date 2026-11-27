@@ -28,7 +28,14 @@ except ImportError as exc:
     )
     sys.exit(1)
 
-from avoidance import AvoidanceController, Detection, FrameDecision, analyze_detections
+from avoidance import (
+    AvoidanceController,
+    Detection,
+    FrameDecision,
+    WallMetrics,
+    analyze_detections,
+    analyze_wall_zones,
+)
 
 
 STANDALONE_HTML = """<!doctype html>
@@ -61,7 +68,7 @@ STANDALONE_HTML = """<!doctype html>
         <h2 style="margin:0">Modo Autônomo · YOLO</h2>
         <span id="badge">Parado</span>
       </div>
-      <div class="camera-box"><img id="frame" src="/capture.jpg" alt="Captura da câmera"></div>
+      <div class="camera-box"><img id="frame" src="/stream" alt="Captura da câmera"></div>
       <div class="meta">
         <div id="decision">Decisão: aguardando…</div>
         <div id="objects">Objetos: nenhum</div>
@@ -73,16 +80,9 @@ STANDALONE_HTML = """<!doctype html>
     </section>
   </main>
   <script>
-    const frame = document.getElementById('frame');
     const badge = document.getElementById('badge');
     const decision = document.getElementById('decision');
     const objects = document.getElementById('objects');
-    function refreshFrame() {
-      frame.onload = () => setTimeout(refreshFrame, 100);
-      frame.onerror = () => setTimeout(refreshFrame, 500);
-      frame.src = '/capture.jpg?t=' + Date.now();
-    }
-    refreshFrame();
     async function poll() {
       try {
         const res = await fetch('/status', { cache: 'no-store' });
@@ -114,19 +114,43 @@ class AutonomousEngine:
         port: int,
         speed: int,
         conf: float,
+        imgsz: int = 320,
+        wall_detect: bool = True,
+        wall_edge_thresh: float = 0.005,
+        wall_std_thresh: float = 18.0,
+        reverse_s: float = 0.45,
+        min_turn_s: float = 0.55,
+        max_turn_s: float = 2.2,
+        confirm_frames: int = 2,
+        prefer_turn: Optional[str] = None,
     ) -> None:
         self.robot_url = robot_url.rstrip("/")
         self.cam_url = cam_url.rstrip("/")
         self.port = port
         self.speed = max(0, min(255, speed))
         self.conf = conf
+        self.imgsz = imgsz
+        self.wall_detect = wall_detect
+        self.wall_edge_thresh = wall_edge_thresh
+        self.wall_std_thresh = wall_std_thresh
 
-        print(f"[YOLO] Carregando modelo '{model_path}'...")
+        print(f"[YOLO] Carregando modelo '{model_path}' (imgsz={imgsz}, wall_detect={wall_detect})...")
         self.model = YOLO(model_path)
         print("[YOLO] Modelo carregado.")
 
-        self.controller = AvoidanceController()
+        pref = prefer_turn if prefer_turn in ("left", "right") else None
+        self.controller = AvoidanceController(
+            reverse_s=reverse_s,
+            min_turn_s=min_turn_s,
+            max_turn_s=max_turn_s,
+            obstacle_confirm_frames=confirm_frames,
+            clear_confirm_frames=confirm_frames,
+            prefer_turn=pref,
+        )
+        self.wall_metrics: Optional[Dict[str, Any]] = None
         self.lock = threading.Lock()
+        self.frame_cond = threading.Condition()
+        self.frame_seq = 0
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
 
@@ -147,6 +171,9 @@ class AutonomousEngine:
         }
         self.error = ""
         self.latest_jpeg: Optional[bytes] = None
+        self._raw_lock = threading.Lock()
+        self._latest_raw_jpeg: Optional[bytes] = None
+        self._latest_raw_ts = 0.0
         self.last_motor_action: Optional[str] = None
         self.last_motor_sent_at = 0.0
         self.last_register_at = 0.0
@@ -239,28 +266,109 @@ class AutonomousEngine:
                 "speed": self.speed,
                 "fps": round(self.fps, 1),
                 "timing_ms": dict(self.timing_ms),
+                "wall_metrics": dict(self.wall_metrics) if self.wall_metrics else None,
                 "error": self.error,
             }
 
     def get_latest_jpeg(self) -> Optional[bytes]:
         with self.lock:
-            return self.latest_jpeg
+            if self.latest_jpeg is not None:
+                return self.latest_jpeg
+        with self._raw_lock:
+            return self._latest_raw_jpeg
+
+    def _notify_new_frame(self) -> None:
+        with self.frame_cond:
+            self.frame_seq += 1
+            self.frame_cond.notify_all()
+
+    @staticmethod
+    def _build_stream_url(cam_url: str) -> str:
+        parsed = urlparse(cam_url)
+        host = parsed.hostname or ""
+        if not host:
+            return f"{cam_url.rstrip('/')}:81/stream"
+        port = parsed.port
+        if port is None or port == 80:
+            port = 81
+        scheme = parsed.scheme or "http"
+        return f"{scheme}://{host}:{port}/stream"
+
+    def camera_reader_loop(self) -> None:
+        """Lê o stream MJPEG contínuo (:81/stream) da ESP32-CAM em background.
+
+        Mantém sempre o frame mais recente em memória, eliminando o handshake HTTP
+        por frame e reduzindo drasticamente a latência da captura.
+        """
+        while not self.stop_event.is_set():
+            with self.lock:
+                cam_url = self.cam_url
+            if not cam_url:
+                time.sleep(0.3)
+                continue
+
+            stream_url = self._build_stream_url(cam_url)
+            try:
+                req = Request(stream_url, method="GET")
+                with urlopen(req, timeout=4.0) as resp:
+                    buf = bytearray()
+                    while not self.stop_event.is_set():
+                        with self.lock:
+                            if self.cam_url != cam_url:
+                                break
+                        chunk = resp.read(4096)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        # Extrai o JPEG mais recente presente no buffer
+                        last_end = buf.rfind(b"\xff\xd9")
+                        if last_end != -1:
+                            start = buf.rfind(b"\xff\xd8", 0, last_end)
+                            if start != -1:
+                                jpg = bytes(buf[start : last_end + 2])
+                                with self._raw_lock:
+                                    self._latest_raw_jpeg = jpg
+                                    self._latest_raw_ts = time.monotonic()
+                                # Se o modo autônomo estiver pausado, exibe o vídeo ao vivo no /stream
+                                with self.lock:
+                                    is_running = self.running
+                                if not is_running:
+                                    self._notify_new_frame()
+                            del buf[: last_end + 2]
+                        elif len(buf) > 250_000:
+                            buf.clear()
+            except (URLError, OSError, ValueError):
+                time.sleep(0.5)
 
     def _fetch_camera_frame(self) -> np.ndarray:
         if not self.cam_url:
             raise RuntimeError("ESP32-CAM ainda não registrada no robô")
-        url = f"{self.cam_url}/capture"
-        req = Request(url, method="GET")
-        with urlopen(req, timeout=2.5) as resp:
-            payload = resp.read()
-        arr = np.frombuffer(payload, dtype=np.uint8)
+
+        # Usa o frame mais recente do stream MJPEG contínuo se estiver fresco (< 1.0s)
+        raw_jpeg: Optional[bytes] = None
+        with self._raw_lock:
+            if self._latest_raw_jpeg is not None and (time.monotonic() - self._latest_raw_ts) < 1.0:
+                raw_jpeg = self._latest_raw_jpeg
+
+        if raw_jpeg is None:
+            url = f"{self.cam_url}/capture"
+            req = Request(url, method="GET")
+            with urlopen(req, timeout=2.5) as resp:
+                raw_jpeg = resp.read()
+
+        arr = np.frombuffer(raw_jpeg, dtype=np.uint8)
         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if frame is None:
             raise RuntimeError("Frame JPEG inválido da ESP32-CAM")
         return frame
 
     def _run_yolo(self, frame: np.ndarray) -> List[Detection]:
-        results = self.model.predict(frame, verbose=False, conf=self.conf)
+        results = self.model.predict(
+            frame,
+            verbose=False,
+            conf=self.conf,
+            imgsz=self.imgsz,
+        )
         detections: List[Detection] = []
         if not results:
             return detections
@@ -320,6 +428,16 @@ class AutonomousEngine:
         hud = f"YOLO: {state_label} ({action})"
         cv2.putText(canvas, hud, (8, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 244, 248), 2)
 
+        if self.wall_metrics:
+            wm = self.wall_metrics
+            cv2.rectangle(canvas, (0, h - 22), (w, h), (16, 20, 27), -1)
+            bar = (
+                f"C:e={wm['center_edge']:.4f} std={wm['center_std']:.0f} "
+                f"| E={wm['left_openness']:.1f} D={wm['right_openness']:.1f}"
+            )
+            bar_color = (80, 120, 255) if wm["center_blocked"] else (120, 220, 150)
+            cv2.putText(canvas, bar, (6, h - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.40, bar_color, 1)
+
         ok, encoded = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         if not ok:
             raise RuntimeError("Falha ao codificar JPEG anotado")
@@ -355,8 +473,20 @@ class AutonomousEngine:
         t_cap = time.perf_counter()
         h, w = frame.shape[:2]
         raw_dets = self._run_yolo(frame)
+        if self.wall_detect:
+            wall_dets, wm = analyze_wall_zones(
+                frame,
+                edge_density_thresh=self.wall_edge_thresh,
+                std_thresh=self.wall_std_thresh,
+            )
+            raw_dets.extend(wall_dets)
+            with self.lock:
+                self.wall_metrics = asdict(wm)
+        else:
+            with self.lock:
+                self.wall_metrics = None
         t_yolo = time.perf_counter()
-        decision = analyze_detections(raw_dets, w, h)
+        decision = analyze_detections(raw_dets, w, h, min_confidence=self.conf)
 
         with self.lock:
             is_running = self.running
@@ -395,6 +525,7 @@ class AutonomousEngine:
                 self.action = action
                 self.state_label = state_label
                 self.reason = reason
+        self._notify_new_frame()
 
     def run_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -479,6 +610,34 @@ def make_handler(engine: AutonomousEngine) -> type[BaseHTTPRequestHandler]:
                 self._send_json(engine.stop(notify_robot=True))
                 return
 
+            if parsed.path == "/stream":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self._send_cors_headers()
+                self.end_headers()
+                last_seq = -1
+                try:
+                    while not engine.stop_event.is_set():
+                        with engine.frame_cond:
+                            if engine.frame_seq == last_seq:
+                                engine.frame_cond.wait(timeout=0.5)
+                            last_seq = engine.frame_seq
+                        jpeg = engine.get_latest_jpeg()
+                        if not jpeg:
+                            continue
+                        header = (
+                            b"--frame\r\n"
+                            b"Content-Type: image/jpeg\r\n"
+                            + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                        )
+                        self.wfile.write(header)
+                        self.wfile.write(jpeg)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                return
+
             if parsed.path == "/capture.jpg":
                 jpeg = engine.get_latest_jpeg()
                 if jpeg is None:
@@ -504,14 +663,36 @@ def make_handler(engine: AutonomousEngine) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+def _get_local_ip() -> str:
+    """Retorna o IP real do PC na rede do robô (melhor esforço)."""
+    import socket as _socket
+    try:
+        with _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM) as s:
+            s.connect(("192.168.4.1", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Servidor YOLO para modo autônomo do robô ESP32")
-    parser.add_argument("--robot-url", default="http://192.168.4.1", help="URL do ESP32 dos motores")
+    # Aceita tanto --robot quanto --robot-url por compatibilidade
+    parser.add_argument("--robot", "--robot-url", dest="robot_url",
+                        default="http://192.168.4.1", help="URL do ESP32 dos motores")
     parser.add_argument("--cam-url", default="", help="URL da ESP32-CAM (opcional; descoberta automática)")
     parser.add_argument("--model", default="yolov8n.pt", help="Modelo YOLO (ex.: yolov8n.pt)")
     parser.add_argument("--port", type=int, default=8000, help="Porta HTTP do servidor YOLO")
     parser.add_argument("--speed", type=int, default=180, help="Velocidade PWM padrão (0-255)")
-    parser.add_argument("--conf", type=float, default=0.35, help="Confiança mínima das detecções YOLO")
+    parser.add_argument("--conf", type=float, default=0.30, help="Confiança mínima das detecções YOLO")
+    parser.add_argument("--imgsz", type=int, default=320, help="Resolução de entrada do YOLO (padrão 320 para QVGA)")
+    parser.add_argument("--no-wall-detect", action="store_true", help="Desativa o detector auxiliar de paredes/superfícies planas")
+    parser.add_argument("--wall-edge-thresh", type=float, default=0.005, help="Limiar de densidade de bordas para detectar parede frontal (padrão 0.005)")
+    parser.add_argument("--wall-std-thresh", type=float, default=18.0, help="Limiar de contraste (desvio-padrão) para parede frontal (padrão 18.0)")
+    parser.add_argument("--reverse-s", type=float, default=0.45, help="Tempo de ré em segundos antes de virar no desvio (padrão 0.45)")
+    parser.add_argument("--min-turn-s", type=float, default=0.55, help="Tempo mínimo de giro em curvas/obstáculos centrais (padrão 0.55)")
+    parser.add_argument("--max-turn-s", type=float, default=2.2, help="Tempo máximo de giro até liberar o corredor (padrão 2.2)")
+    parser.add_argument("--confirm-frames", type=int, default=2, help="Frames consecutivos para confirmar obstáculo ou saída de curva (padrão 2)")
+    parser.add_argument("--prefer-turn", choices=["auto", "left", "right"], default="auto", help="Direção de desempate nas curvas do circuito (auto, left ou right)")
     args = parser.parse_args()
 
     engine = AutonomousEngine(
@@ -521,16 +702,30 @@ def main() -> None:
         port=args.port,
         speed=args.speed,
         conf=args.conf,
+        imgsz=args.imgsz,
+        wall_detect=not args.no_wall_detect,
+        wall_edge_thresh=args.wall_edge_thresh,
+        wall_std_thresh=args.wall_std_thresh,
+        reverse_s=args.reverse_s,
+        min_turn_s=args.min_turn_s,
+        max_turn_s=args.max_turn_s,
+        confirm_frames=args.confirm_frames,
+        prefer_turn=None if args.prefer_turn == "auto" else args.prefer_turn,
     )
     if args.cam_url:
         engine.cam_url_explicit = True
 
+    cam_reader = threading.Thread(target=engine.camera_reader_loop, daemon=True)
+    cam_reader.start()
+
     worker = threading.Thread(target=engine.run_loop, daemon=True)
     worker.start()
 
+    local_ip = _get_local_ip()
     server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(engine))
-    print(f"[HTTP] Servidor autônomo YOLO rodando em http://0.0.0.0:{args.port}")
-    print(f"[HTTP] Conectando ao robô em {args.robot_url}")
+    print(f"[HTTP] Servidor autônomo YOLO pronto!")
+    print(f"[HTTP] ► Cole na interface web  : http://{local_ip}:{args.port}  (campo 'Servidor YOLO')")
+    print(f"[HTTP] ► Conectando ao robô em  : {args.robot_url}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

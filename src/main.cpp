@@ -133,6 +133,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     .camera-box img {
       width: 100%; height: 100%; object-fit: contain; display: block;
     }
+    /* Stream MJPEG direto — baixa latência */
+    .camera-box img.stream-src {
+      width: 100%; height: 100%; object-fit: contain; display: block;
+    }
     .camera-placeholder {
       position: absolute; inset: 0; display: grid; place-items: center;
       padding: 16px; text-align: center; color: #8794a5; font-size: .88rem;
@@ -539,13 +543,61 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       autoFrame.removeAttribute('src');
     }
 
+    function resolvedStreamUrl(camUrl) {
+      if (!camUrl) return '';
+      try {
+        const u = new URL(camUrl);
+        if (!u.port || u.port === '80') u.port = '81';
+        u.pathname = '/stream';
+        u.search = '';
+        return u.toString();
+      } catch (_) {
+        return camUrl + ':81/stream';
+      }
+    }
+
+    // Modos de exibição do vídeo:
+    //   'stream'  → MJPEG contínuo (baixa latência, sem polling)
+    //   'capture' → JPEG polling (fallback)
+    let videoMode = 'stream';
+
+    function startCameraStream() {
+      const yoloUrl = resolvedYoloUrl();
+      const camUrl = resolvedCamUrl();
+      // Prioriza o stream MJPEG contínuo do servidor YOLO (baixa latência + caixas YOLO/parede).
+      // Sem servidor YOLO, conecta direto no stream MJPEG da ESP32-CAM (porta 81).
+      const streamSrc = yoloUrl ? (yoloUrl + '/stream') : resolvedStreamUrl(camUrl);
+      if (!streamSrc) {
+        autoFrame.hidden = true;
+        autoPlaceholder.hidden = false;
+        autoPlaceholder.textContent = 'Informe o endereço do servidor YOLO ou aguarde a ESP32-CAM conectar.';
+        return;
+      }
+      videoMode = 'stream';
+      autoFrame.classList.add('stream-src');
+      autoFrame.onload = () => {
+        if (!autonomousMode) return;
+        autoFrame.hidden = false;
+        autoPlaceholder.hidden = true;
+      };
+      autoFrame.onerror = () => {
+        if (!autonomousMode) return;
+        autoFrame.classList.remove('stream-src');
+        autoFrame.onerror = null;
+        autoFrame.onload = null;
+        videoMode = 'capture';
+        scheduleNextFrame();
+      };
+      autoFrame.src = streamSrc;
+    }
+
     function scheduleNextFrame() {
-      if (!autonomousMode) return;
+      if (!autonomousMode || videoMode !== 'capture') return;
       frameTimer = setTimeout(loadNextFrame, 120);
     }
 
     function loadNextFrame() {
-      if (!autonomousMode) return;
+      if (!autonomousMode || videoMode !== 'capture') return;
       const yoloUrl = resolvedYoloUrl();
       const camUrl = resolvedCamUrl();
       const src = yoloUrl
@@ -636,7 +688,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       autoBadge.textContent = 'Iniciando…';
       await sendCommand('/autonomous?active=1', 'Ativar modo autônomo');
       await startYoloService();
-      loadNextFrame();
+      startCameraStream();
       pollYoloStatus();
       autoStatusTimer = setInterval(pollYoloStatus, 500);
     }
