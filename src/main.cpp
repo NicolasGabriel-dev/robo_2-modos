@@ -42,7 +42,10 @@ AsyncWebServer server(80);
 SemaphoreHandle_t motorMutex = nullptr;
 bool motorActive[MOTOR_COUNT] = {};
 bool pwmReady = true;
+bool autonomousActive = false;
 uint32_t lastMotorCommandAt = 0;
+String cameraIp;
+String yoloUrl;
 
 const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!doctype html>
@@ -108,6 +111,46 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     button:disabled { opacity: .55; cursor: wait; }
     .group-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 13px; }
     .group-button { min-height: 48px; }
+    .auto-launch-btn {
+      width: 100%; min-height: 52px; border: 1px solid #3576d1; border-radius: 12px;
+      background: linear-gradient(135deg, #1b3d70, #235399); color: #eef2f8;
+      font-size: 1rem; font-weight: 800; cursor: pointer;
+    }
+    .auto-launch-btn:active { background: #193764; }
+    .secondary-btn {
+      width: 100%; min-height: 46px; border: 1px solid #364253; border-radius: 10px;
+      background: #222b37; color: #eef2f8; font-weight: 700; cursor: pointer;
+    }
+    .auto-badge {
+      padding: 4px 10px; border-radius: 999px; font-size: .78rem; font-weight: 700;
+      background: #222b37; color: #9ecbff; border: 1px solid #364253;
+    }
+    .camera-box {
+      position: relative; width: 100%; aspect-ratio: 4 / 3; margin-top: 12px;
+      border: 1px solid #29313d; border-radius: 12px; background: #0c1016;
+      overflow: hidden; display: grid; place-items: center;
+    }
+    .camera-box img {
+      width: 100%; height: 100%; object-fit: contain; display: block;
+    }
+    .camera-placeholder {
+      position: absolute; inset: 0; display: grid; place-items: center;
+      padding: 16px; text-align: center; color: #8794a5; font-size: .88rem;
+    }
+    .auto-meta {
+      margin-top: 12px; display: grid; gap: 6px; font-size: .86rem; color: #bac5d3;
+    }
+    .config-grid {
+      margin-top: 12px; display: grid; gap: 8px;
+    }
+    .config-row {
+      display: grid; gap: 4px; font-size: .78rem; color: #9da9b9;
+    }
+    .config-row input {
+      width: 100%; padding: 9px 11px; border: 1px solid #364253; border-radius: 8px;
+      background: #10141b; color: #eef2f8; font: .82rem ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    [hidden] { display: none !important; }
     .dpad-wrap {
       display: flex; flex-direction: column; align-items: center; gap: 12px;
       margin-top: 14px;
@@ -192,10 +235,19 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     <button class="emergency" id="stop-all">PARAR TODOS OS MOTORES</button>
   </header>
   <main>
-    <h1>Teste de motores</h1>
-    <p class="subtitle">Controle de bancada · TB6612FNG</p>
+    <h1>Controle do robô</h1>
+    <p class="subtitle">Controle manual e modo autônomo (YOLO) · TB6612FNG</p>
 
-    <section class="panel" aria-labelledby="speed-title">
+    <div id="manual-view">
+      <section class="panel" aria-labelledby="auto-entry-title">
+        <div class="panel-heading" style="margin-bottom: 12px;">
+          <h2 id="auto-entry-title">Modo autônomo</h2>
+          <span class="motor-name" id="auto-ready-hint">Aguardando câmera/YOLO…</span>
+        </div>
+        <button type="button" class="auto-launch-btn" id="enter-autonomous">ATIVAR MODO AUTÔNOMO</button>
+      </section>
+
+      <section class="panel" aria-labelledby="speed-title">
       <div class="panel-heading">
         <h2 id="speed-title">Velocidade global (PWM)</h2>
         <output class="speed-value" id="speed-value" for="speed">180</output>
@@ -281,6 +333,37 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         <button class="group-button" data-mode="right">Girar Direita</button>
       </div>
     </section>
+    </div>
+
+    <div id="autonomous-view" hidden>
+      <section class="panel" aria-labelledby="auto-view-title">
+        <div class="panel-heading">
+          <h2 id="auto-view-title">Modo autônomo · Visão YOLO</h2>
+          <span class="auto-badge" id="auto-badge">Iniciando…</span>
+        </div>
+        <div class="camera-box">
+          <img id="auto-frame" alt="Captura da câmera do robô" hidden>
+          <div class="camera-placeholder" id="auto-placeholder">Conectando à captura da câmera…</div>
+        </div>
+        <div class="auto-meta">
+          <div id="auto-decision">Decisão: aguardando análise…</div>
+          <div id="auto-objects">Objetos: nenhum detectado</div>
+        </div>
+        <div class="config-grid">
+          <label class="config-row">
+            Servidor YOLO (PC)
+            <input id="yolo-url-input" type="url" placeholder="http://192.168.4.2:8000">
+          </label>
+          <label class="config-row">
+            ESP32-CAM
+            <input id="cam-url-input" type="url" placeholder="http://192.168.4.3">
+          </label>
+        </div>
+        <div style="margin-top: 14px;">
+          <button type="button" class="secondary-btn" id="exit-autonomous">Voltar para Modo Manual</button>
+        </div>
+      </section>
+    </div>
 
     <section class="panel status-line" aria-live="polite">
       <span class="status-pill"><span id="status-dot" class="dot"></span><span id="connection">Verificando ESP32…</span></span>
@@ -295,12 +378,27 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     const connection = document.getElementById('connection');
     const statusDot = document.getElementById('status-dot');
     const driveState = document.getElementById('drive-state');
+    const manualView = document.getElementById('manual-view');
+    const autonomousView = document.getElementById('autonomous-view');
+    const autoReadyHint = document.getElementById('auto-ready-hint');
+    const autoBadge = document.getElementById('auto-badge');
+    const autoFrame = document.getElementById('auto-frame');
+    const autoPlaceholder = document.getElementById('auto-placeholder');
+    const autoDecision = document.getElementById('auto-decision');
+    const autoObjects = document.getElementById('auto-objects');
+    const yoloUrlInput = document.getElementById('yolo-url-input');
+    const camUrlInput = document.getElementById('cam-url-input');
 
     let inFlight = false;
     let queuedCommand = null;
     let activeDrive = null;
     let activePointerId = null;
     let keepAliveTimer = null;
+    let autonomousMode = false;
+    let frameTimer = null;
+    let autoStatusTimer = null;
+    let detectedCameraIp = '';
+    let detectedYoloUrl = '';
     const heldKeys = [];
 
     const DRIVE_LABELS = {
@@ -407,8 +505,153 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
     function forceStopAll() {
       clearManualState();
+      if (autonomousMode) {
+        stopYoloService();
+        autoBadge.textContent = 'Parado por emergência';
+        autoDecision.textContent = 'Decisão: parada de emergência acionada';
+      }
       sendCommand('/stop-all', 'Parar todos os motores');
     }
+
+    function resolvedYoloUrl() {
+      const raw = (yoloUrlInput.value || detectedYoloUrl || '').trim();
+      return raw.replace(/\/+$/, '');
+    }
+
+    function resolvedCamUrl() {
+      const fallback = detectedCameraIp ? ('http://' + detectedCameraIp) : '';
+      const raw = (camUrlInput.value || fallback).trim();
+      return raw.replace(/\/+$/, '');
+    }
+
+    function stopAutonomousTimers() {
+      if (frameTimer !== null) {
+        clearTimeout(frameTimer);
+        frameTimer = null;
+      }
+      if (autoStatusTimer !== null) {
+        clearInterval(autoStatusTimer);
+        autoStatusTimer = null;
+      }
+      autoFrame.onload = null;
+      autoFrame.onerror = null;
+      autoFrame.hidden = true;
+      autoFrame.removeAttribute('src');
+    }
+
+    function scheduleNextFrame() {
+      if (!autonomousMode) return;
+      frameTimer = setTimeout(loadNextFrame, 120);
+    }
+
+    function loadNextFrame() {
+      if (!autonomousMode) return;
+      const yoloUrl = resolvedYoloUrl();
+      const camUrl = resolvedCamUrl();
+      const src = yoloUrl
+        ? (yoloUrl + '/capture.jpg?t=' + Date.now())
+        : (camUrl ? (camUrl + '/capture?t=' + Date.now()) : '');
+      if (!src) {
+        autoFrame.hidden = true;
+        autoPlaceholder.hidden = false;
+        autoPlaceholder.textContent = 'Informe o endereço do servidor YOLO ou aguarde a ESP32-CAM conectar.';
+        scheduleNextFrame();
+        return;
+      }
+      autoFrame.onload = () => {
+        if (!autonomousMode) return;
+        autoFrame.hidden = false;
+        autoPlaceholder.hidden = true;
+        scheduleNextFrame();
+      };
+      autoFrame.onerror = () => {
+        if (!autonomousMode) return;
+        autoFrame.hidden = true;
+        autoPlaceholder.hidden = false;
+        autoPlaceholder.textContent = yoloUrl
+          ? 'Sem resposta do servidor YOLO em ' + yoloUrl
+          : 'Sem resposta da câmera em ' + camUrl;
+        scheduleNextFrame();
+      };
+      autoFrame.src = src;
+    }
+
+    async function pollYoloStatus() {
+      if (!autonomousMode) return;
+      const yoloUrl = resolvedYoloUrl();
+      if (!yoloUrl) {
+        autoBadge.textContent = 'Aguardando servidor YOLO';
+        autoDecision.textContent = 'Decisão: servidor Python YOLO não detectado';
+        return;
+      }
+      try {
+        const res = await fetch(yoloUrl + '/status', { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        autoBadge.textContent = data.running ? (data.state_label || 'Ativo') : 'Parado';
+        const lat = data.timing_ms ? (' (' + data.timing_ms.reaction_total + ' ms)') : '';
+        autoDecision.textContent = 'Decisão: ' + (data.reason || data.action || 'aguardando') + lat;
+        const objs = Array.isArray(data.detections) && data.detections.length
+          ? data.detections.map(d => d.label + ' (' + d.zone + ')').join(', ')
+          : 'nenhum detectado';
+        autoObjects.textContent = 'Objetos: ' + objs;
+        if (!data.running && data.error) {
+          autoDecision.textContent = 'Erro: ' + data.error;
+        }
+      } catch (_) {
+        autoBadge.textContent = 'YOLO offline';
+        autoDecision.textContent = 'Decisão: inicie autonomous_server.py no PC';
+      }
+    }
+
+    async function startYoloService() {
+      const yoloUrl = resolvedYoloUrl();
+      if (!yoloUrl) {
+        autoBadge.textContent = 'Aguardando servidor YOLO';
+        return;
+      }
+      const camUrl = resolvedCamUrl();
+      const params = new URLSearchParams({ speed: speedSlider.value });
+      if (camUrl) params.set('cam_url', camUrl);
+      try {
+        await fetch(yoloUrl + '/start?' + params.toString(), { method: 'POST' });
+      } catch (_) {}
+    }
+
+    async function stopYoloService() {
+      const yoloUrl = resolvedYoloUrl();
+      if (!yoloUrl) return;
+      try {
+        await fetch(yoloUrl + '/stop', { method: 'POST' });
+      } catch (_) {}
+    }
+
+    async function enterAutonomousMode() {
+      clearManualState();
+      autonomousMode = true;
+      manualView.hidden = true;
+      autonomousView.hidden = false;
+      autoPlaceholder.hidden = false;
+      autoPlaceholder.textContent = 'Conectando à captura da câmera…';
+      autoBadge.textContent = 'Iniciando…';
+      await sendCommand('/autonomous?active=1', 'Ativar modo autônomo');
+      await startYoloService();
+      loadNextFrame();
+      pollYoloStatus();
+      autoStatusTimer = setInterval(pollYoloStatus, 500);
+    }
+
+    async function exitAutonomousMode() {
+      autonomousMode = false;
+      stopAutonomousTimers();
+      await stopYoloService();
+      await sendCommand('/autonomous?active=0', 'Voltar ao modo manual');
+      autonomousView.hidden = true;
+      manualView.hidden = false;
+    }
+
+    document.getElementById('enter-autonomous').addEventListener('click', enterAutonomousMode);
+    document.getElementById('exit-autonomous').addEventListener('click', exitAutonomousMode);
 
     document.querySelectorAll('[data-drive]').forEach(button => {
       button.addEventListener('contextmenu', e => e.preventDefault());
@@ -435,6 +678,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     document.getElementById('dpad-stop').addEventListener('click', forceStopAll);
 
     window.addEventListener('keydown', e => {
+      if (autonomousMode) return;
       const mode = KEY_TO_DRIVE[e.key];
       if (!mode) return;
       e.preventDefault();
@@ -487,7 +731,19 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
       try {
         const response = await fetch('/status', { cache: 'no-store' });
         if (!response.ok) throw new Error('HTTP ' + response.status);
-        await response.json();
+        const data = await response.json();
+        if (data.cameraIp) {
+          detectedCameraIp = data.cameraIp;
+          if (!camUrlInput.value) camUrlInput.value = 'http://' + data.cameraIp;
+        }
+        if (data.yoloUrl) {
+          detectedYoloUrl = data.yoloUrl;
+          if (!yoloUrlInput.value) yoloUrlInput.value = data.yoloUrl;
+        }
+        const parts = [];
+        parts.push(data.cameraIp ? ('Câmera: ' + data.cameraIp) : 'Câmera pendente');
+        parts.push(data.yoloUrl ? 'YOLO pronto' : 'YOLO pendente');
+        autoReadyHint.textContent = parts.join(' · ');
         setConnection(true);
       } catch (_) {
         setConnection(false);
@@ -580,14 +836,67 @@ void sendJsonError(AsyncWebServerRequest *request, int status,
 }
 
 void setupRoutes() {
+  DefaultHeaders::Instance().addHeader("Access-Control-Allow-Origin", "*");
+
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
     request->send(200, "text/html; charset=utf-8", INDEX_HTML);
   });
 
   server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request) {
+    String json = "{\"ok\":true,\"pwmReady\":";
+    json += pwmReady ? "true" : "false";
+    json += ",\"autonomous\":";
+    json += autonomousActive ? "true" : "false";
+    json += ",\"cameraIp\":\"";
+    json += cameraIp;
+    json += "\",\"yoloUrl\":\"";
+    json += yoloUrl;
+    json += "\"}";
+    request->send(200, "application/json", json);
+  });
+
+  server.on("/camera/register", HTTP_GET, [](AsyncWebServerRequest *request) {
+    String ip = request->hasParam("ip") ? request->getParam("ip")->value()
+                                        : request->client()->remoteIP().toString();
+    ip.trim();
+    if (ip.isEmpty()) {
+      sendJsonError(request, 400, "IP invalido");
+      return;
+    }
+    cameraIp = ip;
+    Serial.printf("ESP32-CAM registrada: %s\n", cameraIp.c_str());
     request->send(200, "application/json",
-                  "{\"ok\":true,\"pwmReady\":" +
-                      String(pwmReady ? "true" : "false") + "}");
+                  "{\"ok\":true,\"cameraIp\":\"" + cameraIp + "\"}");
+  });
+
+  server.on("/yolo/register", HTTP_GET, [](AsyncWebServerRequest *request) {
+    long port = 8000;
+    if (request->hasParam("port")) {
+      parseIntegerParameter(request, "port", 1, 65535, port);
+    }
+    const String ip = request->client()->remoteIP().toString();
+    yoloUrl = "http://" + ip + ":" + String(port);
+    Serial.printf("Servidor YOLO registrado: %s\n", yoloUrl.c_str());
+    request->send(200, "application/json",
+                  "{\"ok\":true,\"yoloUrl\":\"" + yoloUrl + "\"}");
+  });
+
+  server.on("/autonomous", HTTP_GET, [](AsyncWebServerRequest *request) {
+    long active = 0;
+    if (!parseIntegerParameter(request, "active", 0, 1, active)) {
+      sendJsonError(request, 400, "Parametro active invalido (use 0 ou 1)");
+      return;
+    }
+    xSemaphoreTake(motorMutex, portMAX_DELAY);
+    autonomousActive = (active == 1);
+    if (!autonomousActive) {
+      stopAllMotorsLocked();
+    }
+    recordCommandLocked();
+    xSemaphoreGive(motorMutex);
+    request->send(200, "application/json",
+                  String("{\"ok\":true,\"autonomous\":") +
+                      (autonomousActive ? "true" : "false") + "}");
   });
 
   server.on("/motor", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -627,6 +936,7 @@ void setupRoutes() {
     }
 
     xSemaphoreTake(motorMutex, portMAX_DELAY);
+    autonomousActive = false;
     setMotorLocked(index, static_cast<int>(direction),
                    static_cast<uint8_t>(speed));
     recordCommandLocked();
@@ -668,7 +978,19 @@ void setupRoutes() {
       return;
     }
 
+    const bool fromAuto =
+        request->hasParam("source") &&
+        request->getParam("source")->value() == "auto";
+
     xSemaphoreTake(motorMutex, portMAX_DELAY);
+    if (fromAuto && !autonomousActive) {
+      xSemaphoreGive(motorMutex);
+      sendJsonError(request, 409, "Modo autonomo desativado");
+      return;
+    }
+    if (!fromAuto) {
+      autonomousActive = false;
+    }
     for (size_t i = 0; i < MOTOR_COUNT; ++i) {
       setMotorLocked(i, directions[i], static_cast<uint8_t>(speed));
     }
@@ -679,6 +1001,7 @@ void setupRoutes() {
 
   server.on("/stop-all", HTTP_GET, [](AsyncWebServerRequest *request) {
     xSemaphoreTake(motorMutex, portMAX_DELAY);
+    autonomousActive = false;
     stopAllMotorsLocked();
     recordCommandLocked();
     xSemaphoreGive(motorMutex);
@@ -748,6 +1071,7 @@ void loop() {
     if (anyMotorActive &&
         static_cast<uint32_t>(millis() - lastMotorCommandAt) >=
             FAILSAFE_TIMEOUT_MS) {
+      autonomousActive = false;
       stopAllMotorsLocked();
       Serial.println("Fail-safe: motores parados por inatividade.");
     }
